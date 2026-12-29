@@ -1,27 +1,42 @@
 'use client';
 
-import dynamic from 'next/dynamic';
-
-// Dynamic import to avoid SSR issues with browser-only features
-const MultiAgentChat = dynamic(
-  () => import('@/components/MultiAgentChat'),
-  { 
-    ssr: false,
-    loading: () => (
-      <div className="flex items-center justify-center h-screen bg-gray-900">
-        <div className="text-center">
-          <div className="w-12 h-12 border-4 border-cyan-500 border-t-transparent rounded-full animate-spin mx-auto mb-4" />
-          <p className="text-gray-400">Loading StatMiner...</p>
-        </div>
-      </div>
-    ),
-  }
-);
+import React, { useState, useEffect } from 'react';
+import { useChatStore } from '@/lib/stores/chat-store';
+import MultiAgentChat from '@/components/MultiAgentChat';
+import ApiKeyPrompt from '@/components/ApiKeyPrompt';
 
 export default function Home() {
+  const [showApiKeyPrompt, setShowApiKeyPrompt] = useState(false);
+  const { providers, createSession, currentSessionId } = useChatStore();
+
+  useEffect(() => {
+    if (!currentSessionId) {
+      createSession('Default Session');
+    }
+  }, [currentSessionId, createSession]);
+
+  const hasConfiguredProvider = providers.some(
+    (p) => p.apiKey && p.apiKey.length > 0
+  );
+
   return (
-    <main className="min-h-screen bg-gray-900">
-      <MultiAgentChat />
+    <main className="h-screen flex flex-col bg-gray-50 dark:bg-gray-900">
+      {currentSessionId ? (
+        <MultiAgentChat sessionId={currentSessionId} />
+      ) : (
+        <div className="flex items-center justify-center h-full">
+          <div className="animate-pulse text-gray-500 dark:text-gray-400">
+            Initializing session...
+          </div>
+        </div>
+      )}
+
+      {showApiKeyPrompt && (
+        <ApiKeyPrompt
+          providers={providers}
+          onApiKeysConfigured={() => setShowApiKeyPrompt(false)}
+        />
+      )}
     </main>
   );
 }

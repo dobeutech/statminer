@@ -82,7 +82,7 @@ export interface DataSource {
 export const DataResultSchema = z.object({
   source: z.string(),
   dataset: z.string(),
-  data: z.array(z.record(z.unknown())),
+  data: z.array(z.record(z.string(), z.unknown())),
   metadata: z.object({
     fetchedAt: z.date(),
     rowCount: z.number(),
@@ -96,7 +96,7 @@ export const FetchParamsSchema = z.object({
   variables: z.array(z.string()).optional(),
   geography: z.string().optional(),
   year: z.union([z.number(), z.string()]).optional(),
-  filters: z.record(z.union([z.string(), z.number()])).optional(),
+  filters: z.record(z.string(), z.union([z.string(), z.number()])).optional(),
   limit: z.number().positive().optional(),
   offset: z.number().nonnegative().optional(),
 });
@@ -108,7 +108,7 @@ export function validateDataResult(data: unknown): ValidationResult {
   if (!result.success) {
     return {
       valid: false,
-      errors: result.error.errors.map(e => ({
+      errors: result.error.issues.map(e => ({
         path: e.path.join('.'),
         message: e.message,
       })),

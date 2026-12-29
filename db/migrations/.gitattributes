@@ -1,0 +1,2 @@
+# The ledger stores a checksum of the file bytes, so line endings must not vary by checkout.
+*.sql text eol=lf

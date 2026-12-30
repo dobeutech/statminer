@@ -63,3 +63,16 @@ sw.js.map
 *.tmp
 *.temp
 .cache/
+.harness/runs/
+.harness/lessons-inbox.md
+.harness.bak-*/
+.claude/*.local.md
+.harness/review/screens/
+.harness/gtm/*/screens/
+.harness/handoff/latest.md
+.harness/.skills-checked
+.harness/settings.cache.json
+.harness/upgrade-from.txt
+.harness/skill-updates.json
+.harness/cache/
+.harness/.locks/

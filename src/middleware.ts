@@ -73,6 +73,21 @@ export function middleware(request: NextRequest) {
     response.headers.set(key, value);
   });
 
+  // Apply private no-store headers to private routes (/api/* except /api/health, /auth/*, /sources*)
+  const isPrivateRoute =
+    (pathname.startsWith('/api/') && pathname !== '/api/health') ||
+    pathname.startsWith('/auth/') ||
+    pathname.startsWith('/sources');
+
+  if (isPrivateRoute) {
+    response.headers.set(
+      'Cache-Control',
+      'private, no-store, no-cache, must-revalidate, max-age=0'
+    );
+    response.headers.set('Pragma', 'no-cache');
+    response.headers.set('Vary', 'Cookie, Authorization');
+  }
+
   // CORS for API routes
   if (pathname.startsWith('/api/')) {
     const origin = request.headers.get('origin');

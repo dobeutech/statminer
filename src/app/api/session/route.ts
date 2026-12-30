@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth';
-import SessionManager from '@/lib/auth/session-manager';
-import { UserPreferences } from '@/types';
 import { z } from 'zod';
-
-function getUserId(user: { name?: string | null; email?: string | null; image?: string | null } & Record<string, unknown>): string | undefined {
-  return (user as any).id ?? user.email ?? undefined;
-}
+import SessionManager from '@/lib/auth/session-manager';
+import { createAuthOptions } from '@/lib/auth/nextauth-options';
+import { getDefaultAccountStore } from '@/lib/auth/account-store';
+import { applyPrivateNoStoreHeaders, authorizeAccountAction } from '@/lib/auth/access';
+import type { UserPreferences } from '@/types';
 
 const sessionManager = SessionManager.getInstance();
 
@@ -15,11 +14,13 @@ const PreferencesUpdateSchema = z.object({
   defaultProviders: z.array(z.string()).optional(),
   chatViewMode: z.enum(['tabs', 'quad', 'comparison']).optional(),
   autoSave: z.boolean().optional(),
-  notifications: z.object({
-    email: z.boolean().optional(),
-    browser: z.boolean().optional(),
-    apiAlerts: z.boolean().optional(),
-  }).optional(),
+  notifications: z
+    .object({
+      email: z.boolean().optional(),
+      browser: z.boolean().optional(),
+      apiAlerts: z.boolean().optional(),
+    })
+    .optional(),
 });
 
 const ApiKeySchema = z.object({
@@ -27,40 +28,66 @@ const ApiKeySchema = z.object({
   apiKey: z.string().min(1),
 });
 
-// Get or create session
+function sanitizePreferences(preferences: UserPreferences) {
+  const configuredProviders = Object.keys(preferences.apiKeys ?? {}).sort();
+  return {
+    theme: preferences.theme,
+    defaultProviders: preferences.defaultProviders,
+    chatViewMode: preferences.chatViewMode,
+    autoSave: preferences.autoSave,
+    notifications: preferences.notifications,
+    configuredProviders,
+  };
+}
+
+function privateJson(body: unknown, status: number = 200) {
+  return applyPrivateNoStoreHeaders(NextResponse.json(body, { status }));
+}
+
+async function requireAuthorizedAccount() {
+  const authOptions = createAuthOptions();
+  const authSession = (await getServerSession(authOptions)) as
+    | ({
+        user?: { id?: string; sessionVersion?: number };
+        revoked?: boolean;
+      } & Record<string, unknown>)
+    | null;
+
+  const decision = await authorizeAccountAction(getDefaultAccountStore(), {
+    accountId: authSession?.user?.id,
+    sessionVersion: authSession?.user?.sessionVersion,
+    revoked: authSession?.revoked,
+  });
+
+  return decision;
+}
+
 export async function GET(request: NextRequest) {
   try {
-    const authSession = await getServerSession();
-    if (!authSession?.user) {
-      return NextResponse.json(
-        { success: false, error: 'Authentication required' },
-        { status: 401 }
-      );
+    const auth = await requireAuthorizedAccount();
+    if (!auth.allowed) {
+      return privateJson({ success: false, error: auth.reason }, auth.status);
     }
 
     const sessionId = request.nextUrl.searchParams.get('sessionId');
-    
     let userSession;
-    
+
     if (sessionId) {
       userSession = sessionManager.getSession(sessionId);
-      if (userSession && userSession.userId !== getUserId(authSession.user!)) {
-        return NextResponse.json(
-          { success: false, error: 'Access denied' },
-          { status: 403 }
-        );
+      if (userSession && userSession.userId !== auth.account.id) {
+        return privateJson({ success: false, error: 'Access denied' }, 403);
       }
     }
-    
+
     if (!userSession) {
-      userSession = sessionManager.createSession(getUserId(authSession.user!));
+      userSession = sessionManager.createSession(auth.account.id);
     }
 
-    return NextResponse.json({
+    return privateJson({
       success: true,
       session: {
         id: userSession.id,
-        preferences: userSession.preferences,
+        preferences: sanitizePreferences(userSession.preferences),
         apiUsage: userSession.apiUsage,
         chatSessions: userSession.chatSessions.length,
         createdAt: userSession.createdAt,
@@ -69,175 +96,117 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     console.error('Session GET error:', error);
-    return NextResponse.json(
-      { success: false, error: 'Failed to get session' },
-      { status: 500 }
-    );
+    return privateJson({ success: false, error: 'Failed to get session' }, 500);
   }
 }
 
-// Update session preferences
 export async function PUT(request: NextRequest) {
   try {
-    const authSession = await getServerSession();
-    if (!authSession?.user) {
-      return NextResponse.json(
-        { success: false, error: 'Authentication required' },
-        { status: 401 }
-      );
+    const auth = await requireAuthorizedAccount();
+    if (!auth.allowed) {
+      return privateJson({ success: false, error: auth.reason }, auth.status);
     }
 
     const sessionId = request.nextUrl.searchParams.get('sessionId');
     if (!sessionId) {
-      return NextResponse.json(
-        { success: false, error: 'Session ID is required' },
-        { status: 400 }
-      );
+      return privateJson({ success: false, error: 'Session ID is required' }, 400);
     }
 
     const body = await request.json();
-    
-    // Validate the request body
     const validatedData = PreferencesUpdateSchema.parse(body);
 
     const existingSession = sessionManager.getSession(sessionId);
-    if (existingSession && existingSession.userId !== getUserId(authSession.user!)) {
-      return NextResponse.json(
-        { success: false, error: 'Access denied' },
-        { status: 403 }
-      );
+    if (!existingSession) {
+      return privateJson({ success: false, error: 'Session not found' }, 404);
     }
-    
-    const success = sessionManager.updatePreferences(sessionId, validatedData as Partial<UserPreferences>);
-    
-    if (!success) {
-      return NextResponse.json(
-        { success: false, error: 'Session not found' },
-        { status: 404 }
-      );
+    if (existingSession.userId !== auth.account.id) {
+      return privateJson({ success: false, error: 'Access denied' }, 403);
     }
 
+    sessionManager.updatePreferences(sessionId, validatedData as Partial<UserPreferences>);
     const updatedSession = sessionManager.getSession(sessionId);
-    
-    return NextResponse.json({
+
+    return privateJson({
       success: true,
-      preferences: updatedSession?.preferences,
+      preferences: updatedSession ? sanitizePreferences(updatedSession.preferences) : null,
     });
   } catch (error) {
-    console.error('Session PUT error:', error);
-    
     if (error instanceof z.ZodError) {
-      return NextResponse.json(
+      return privateJson(
         { success: false, error: 'Invalid request data', details: error.issues },
-        { status: 400 }
+        400
       );
     }
-    
-    return NextResponse.json(
-      { success: false, error: 'Failed to update session' },
-      { status: 500 }
-    );
+    console.error('Session PUT error:', error);
+    return privateJson({ success: false, error: 'Failed to update session' }, 500);
   }
 }
 
-// Store API key
 export async function POST(request: NextRequest) {
   try {
-    const authSession = await getServerSession();
-    if (!authSession?.user) {
-      return NextResponse.json(
-        { success: false, error: 'Authentication required' },
-        { status: 401 }
-      );
+    const auth = await requireAuthorizedAccount();
+    if (!auth.allowed) {
+      return privateJson({ success: false, error: auth.reason }, auth.status);
     }
 
     const sessionId = request.nextUrl.searchParams.get('sessionId');
     if (!sessionId) {
-      return NextResponse.json(
-        { success: false, error: 'Session ID is required' },
-        { status: 400 }
-      );
+      return privateJson({ success: false, error: 'Session ID is required' }, 400);
     }
 
     const body = await request.json();
     const { providerId, apiKey } = ApiKeySchema.parse(body);
 
     const existingSession = sessionManager.getSession(sessionId);
-    if (existingSession && existingSession.userId !== getUserId(authSession.user!)) {
-      return NextResponse.json(
-        { success: false, error: 'Access denied' },
-        { status: 403 }
-      );
+    if (!existingSession) {
+      return privateJson({ success: false, error: 'Session not found' }, 404);
     }
-    
-    const success = sessionManager.storeApiKey(sessionId, providerId, apiKey);
-    
-    if (!success) {
-      return NextResponse.json(
-        { success: false, error: 'Session not found' },
-        { status: 404 }
-      );
+    if (existingSession.userId !== auth.account.id) {
+      return privateJson({ success: false, error: 'Access denied' }, 403);
     }
 
-    return NextResponse.json({
+    sessionManager.storeApiKey(sessionId, providerId, apiKey);
+
+    return privateJson({
       success: true,
       message: `API key stored for ${providerId}`,
     });
   } catch (error) {
-    console.error('Session POST error:', error);
-    
     if (error instanceof z.ZodError) {
-      return NextResponse.json(
+      return privateJson(
         { success: false, error: 'Invalid request data', details: error.issues },
-        { status: 400 }
+        400
       );
     }
-    
-    return NextResponse.json(
-      { success: false, error: 'Failed to store API key' },
-      { status: 500 }
-    );
+    console.error('Session POST error:', error);
+    return privateJson({ success: false, error: 'Failed to store API key' }, 500);
   }
 }
 
-// Delete session
 export async function DELETE(request: NextRequest) {
   try {
-    const authSession = await getServerSession();
-    if (!authSession?.user) {
-      return NextResponse.json(
-        { success: false, error: 'Authentication required' },
-        { status: 401 }
-      );
+    const auth = await requireAuthorizedAccount();
+    if (!auth.allowed) {
+      return privateJson({ success: false, error: auth.reason }, auth.status);
     }
 
     const sessionId = request.nextUrl.searchParams.get('sessionId');
     if (!sessionId) {
-      return NextResponse.json(
-        { success: false, error: 'Session ID is required' },
-        { status: 400 }
-      );
+      return privateJson({ success: false, error: 'Session ID is required' }, 400);
     }
 
     const existingSession = sessionManager.getSession(sessionId);
-    if (existingSession && existingSession.userId !== getUserId(authSession.user!)) {
-      return NextResponse.json(
-        { success: false, error: 'Access denied' },
-        { status: 403 }
-      );
+    if (existingSession && existingSession.userId !== auth.account.id) {
+      return privateJson({ success: false, error: 'Access denied' }, 403);
     }
 
     const success = sessionManager.deleteSession(sessionId);
-    
-    return NextResponse.json({
+    return privateJson({
       success,
       message: success ? 'Session deleted' : 'Session not found',
     });
   } catch (error) {
     console.error('Session DELETE error:', error);
-    return NextResponse.json(
-      { success: false, error: 'Failed to delete session' },
-      { status: 500 }
-    );
+    return privateJson({ success: false, error: 'Failed to delete session' }, 500);
   }
 }

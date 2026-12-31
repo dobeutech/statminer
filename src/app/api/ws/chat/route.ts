@@ -1,14 +1,21 @@
 import { NextRequest } from 'next/server';
-import { Server as SocketIOServer } from 'socket.io';
+import { Server as SocketIOServer, type Socket } from 'socket.io';
 import { createServer } from 'http';
 import { parse } from 'url';
 import { WebSocketMessage, ChatRequestSchema } from '@/types';
 import { sendToLLMProviders } from '@/lib/llm-providers';
-import { validateApiKey } from '@/lib/auth/validate-api-key';
+import { accountDenial, authorizeSocketAccount, requireAuthorizedAccount } from '@/lib/auth/require-account';
 import { z } from 'zod';
 import logger from '@/lib/logger';
 
 let io: SocketIOServer | undefined;
+
+function checkSocketAccount(socket: Socket) {
+  const request = new NextRequest('http://localhost/api/ws/chat', {
+    headers: { cookie: socket.request.headers.cookie ?? '' },
+  });
+  return authorizeSocketAccount(request);
+}
 
 const initializeSocketIO = () => {
   if (!io) {
@@ -24,42 +31,47 @@ const initializeSocketIO = () => {
       transports: ['websocket', 'polling'],
     });
 
+    io.use(async (socket, next) => {
+      try {
+        const auth = await checkSocketAccount(socket);
+        if (!auth.allowed) return next(new Error('Authentication required'));
+        socket.data.roomScope = `${auth.account.id}:${auth.account.sessionVersion}`;
+        next();
+      } catch (error) {
+        logger.error({ err: error }, 'Socket account check failed');
+        next(new Error('Authentication required'));
+      }
+    });
+
     io.on('connection', (socket) => {
       logger.info({ socketId: socket.id }, 'Client connected');
 
+      socket.use(async (_packet, next) => {
+        try {
+          const auth = await checkSocketAccount(socket);
+          if (auth.allowed) return next();
+        } catch (error) {
+          logger.error({ err: error }, 'Socket account check failed');
+        }
+        socket.disconnect(true);
+        next(new Error('Authentication required'));
+      });
+
+      const room = (sessionId: string) => `${socket.data.roomScope}:${sessionId}`;
       socket.on('join-session', (sessionId: string) => {
-        socket.join(sessionId);
+        socket.join(room(sessionId));
         logger.info({ socketId: socket.id, sessionId }, 'Socket joined session');
       });
 
       socket.on('leave-session', (sessionId: string) => {
-        socket.leave(sessionId);
+        socket.leave(room(sessionId));
         logger.info({ socketId: socket.id, sessionId }, 'Socket left session');
       });
 
       socket.on('chat-message', async (data: WebSocketMessage) => {
         try {
           const validatedData = ChatRequestSchema.parse(data.payload);
-          
-          const authToken = socket.handshake.auth?.token;
-          if (!authToken) {
-            socket.emit('error', {
-              type: 'auth_error',
-              message: 'Authentication required. Provide a token in handshake auth.',
-            });
-            return;
-          }
-
-          const isValidUser = await validateApiKey(authToken);
-          if (!isValidUser) {
-            socket.emit('error', {
-              type: 'auth_error',
-              message: 'Invalid or expired authentication token.',
-            });
-            return;
-          }
-          
-          await handleChatMessage(socket, validatedData, data.sessionId);
+          await handleChatMessage(socket, validatedData, data.sessionId ? room(data.sessionId) : undefined);
           
         } catch (error) {
           logger.error({ err: error }, 'Chat message error');
@@ -83,7 +95,7 @@ const initializeSocketIO = () => {
 };
 
 async function handleChatMessage(
-  socket: any, 
+  socket: Socket,
   data: z.infer<typeof ChatRequestSchema>, 
   sessionId?: string
 ) {
@@ -162,7 +174,9 @@ export async function GET(req: NextRequest) {
   
   if (pathname === '/api/ws/chat') {
     try {
-      const io = initializeSocketIO();
+      const auth = await requireAuthorizedAccount();
+      if (!auth.allowed) return accountDenial(auth);
+      initializeSocketIO();
       
       return new Response(
         JSON.stringify({
@@ -202,7 +216,9 @@ export async function POST(req: NextRequest) {
   
   if (pathname === '/api/ws/chat' && query.transport === 'polling') {
     try {
-      const io = initializeSocketIO();
+      const auth = await requireAuthorizedAccount();
+      if (!auth.allowed) return accountDenial(auth);
+      initializeSocketIO();
       // Handle Socket.IO polling requests
       return new Response('OK', { status: 200 });
     } catch (error) {

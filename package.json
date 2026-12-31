@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "auth:owner": "node --experimental-strip-types scripts/auth-owner.mjs",
     "dev": "next dev --webpack -p 5000 -H 0.0.0.0",
     "build": "next build --webpack",
     "start": "next start -p 5000 -H 0.0.0.0",
@@ -22,6 +23,7 @@
     "neo4j-driver": "^6.3.2",
     "next": "16.4.6",
     "next-auth": "^4.24.15",
+    "pg": "^8.23.1",
     "pino": "^10.4.0",
     "pino-pretty": "^13.2.0",
     "posthog-js": "^1.448.0",
@@ -42,6 +44,7 @@
     "@testing-library/react": "^16.3.3",
     "@types/d3": "^7.4.3",
     "@types/node": "^26",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@typescript/native": "npm:typescript@^7.0.2",

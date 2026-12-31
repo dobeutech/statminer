@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getServerSession } from 'next-auth';
+import { accountDenial, requireAuthorizedAccount } from '@/lib/auth/require-account';
 import crypto from 'crypto';
 import { z } from 'zod';
 import { WebhookEvent, WebhookEndpoint } from '@/types';
@@ -33,11 +33,6 @@ function isUrlAllowed(urlString: string): boolean {
   }
 }
 
-async function requireAuth(request: NextRequest): Promise<boolean> {
-  const session = await getServerSession();
-  return !!session?.user;
-}
-
 // Webhook event schema
 const WebhookEventSchema = z.object({
   event: z.string(),
@@ -64,14 +59,10 @@ function verifyWebhookSignature(
 }
 
 // GET: List registered webhooks
-export async function GET(request: NextRequest) {
+export async function GET() {
   try {
-    if (!(await requireAuth(request))) {
-      return NextResponse.json(
-        { success: false, error: 'Authentication required' },
-        { status: 401 }
-      );
-    }
+    const auth = await requireAuthorizedAccount();
+    if (!auth.allowed) return accountDenial(auth);
 
     const webhooks = Array.from(webhookEndpoints.values()).map(webhook => ({
       id: webhook.id,
@@ -103,12 +94,8 @@ export async function POST(request: NextRequest) {
 
     // Register new webhook endpoint
     if (webhookAction === 'register') {
-      if (!(await requireAuth(request))) {
-        return NextResponse.json(
-          { success: false, error: 'Authentication required' },
-          { status: 401 }
-        );
-      }
+      const auth = await requireAuthorizedAccount();
+      if (!auth.allowed) return accountDenial(auth);
 
       const body = await request.json();
       
@@ -153,12 +140,8 @@ export async function POST(request: NextRequest) {
 
     // Trigger webhook event
     if (webhookAction === 'trigger') {
-      if (!(await requireAuth(request))) {
-        return NextResponse.json(
-          { success: false, error: 'Authentication required' },
-          { status: 401 }
-        );
-      }
+      const auth = await requireAuthorizedAccount();
+      if (!auth.allowed) return accountDenial(auth);
       const body = await request.json();
       const event = WebhookEventSchema.parse(body);
       
@@ -274,12 +257,8 @@ export async function POST(request: NextRequest) {
 // PUT: Update webhook endpoint
 export async function PUT(request: NextRequest) {
   try {
-    if (!(await requireAuth(request))) {
-      return NextResponse.json(
-        { success: false, error: 'Authentication required' },
-        { status: 401 }
-      );
-    }
+    const auth = await requireAuthorizedAccount();
+    if (!auth.allowed) return accountDenial(auth);
 
     const webhookId = request.nextUrl.searchParams.get('id');
     
@@ -351,12 +330,8 @@ export async function PUT(request: NextRequest) {
 // DELETE: Remove webhook endpoint
 export async function DELETE(request: NextRequest) {
   try {
-    if (!(await requireAuth(request))) {
-      return NextResponse.json(
-        { success: false, error: 'Authentication required' },
-        { status: 401 }
-      );
-    }
+    const auth = await requireAuthorizedAccount();
+    if (!auth.allowed) return accountDenial(auth);
 
     const webhookId = request.nextUrl.searchParams.get('id');
     

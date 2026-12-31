@@ -63,6 +63,9 @@ Create a `.env.example` file or set these in the Replit Secrets panel:
 |---|---|---|
 | `NEXTAUTH_URL` | Base URL of the app (e.g., `https://your-app.replit.app`) | Yes |
 | `NEXTAUTH_SECRET` | Random secret for NextAuth session encryption | Yes |
+| `DATABASE_URL` | PostgreSQL connection URL for accounts and invitations | Production |
+| `GOOGLE_CLIENT_ID` | Google OAuth client ID | For Google sign-in |
+| `GOOGLE_CLIENT_SECRET` | Google OAuth client secret | For Google sign-in |
 | `NODE_ENV` | `development` or `production` | Yes |
 | `OPENAI_API_KEY` | OpenAI API key | Optional |
 | `ANTHROPIC_API_KEY` | Anthropic API key | Optional |
@@ -71,6 +74,33 @@ Create a `.env.example` file or set these in the Replit Secrets panel:
 | `NEO4J_PASSWORD` | Neo4j password | Optional |
 
 At least one LLM provider API key is required for chat functionality.
+
+## Account administration
+
+Apply the [database migrations](db/README.md) before starting the app. Set
+`DATABASE_URL` on the app and when running the owner commands. Production sign-in
+requires PostgreSQL. Development and tests may use a process-local store when the
+URL is unset.
+
+Register `<NEXTAUTH_URL>/api/auth/callback/google` as the Google OAuth redirect
+URI. Send the invitee the app's `/auth/signin` URL. Their verified Google email
+must match the invitation. Invitations expire after seven days.
+
+Run the owner commands with Node.js 22.18 or newer from the repository root.
+
+```sh
+npm run auth:owner -- invite member@example.com
+npm run auth:owner -- revoke-invite <invitation-id>
+npm run auth:owner -- suspend member@example.com
+npm run auth:owner -- restore member@example.com
+```
+
+The invite command prints the ID needed for revocation. A restored account must
+sign in again. Run the PostgreSQL-backed sign-in tests with
+`bash scripts/db/test-auth.sh` using the locally cached `postgres:16` image.
+
+Provider-key vault integration and browser storage cleanup on account switch
+remain follow-up work. Service worker caching is limited to the public shell.
 
 ## Dataset Integration
 

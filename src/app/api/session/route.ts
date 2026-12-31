@@ -1,10 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getServerSession } from 'next-auth';
 import { z } from 'zod';
 import SessionManager from '@/lib/auth/session-manager';
-import { createAuthOptions } from '@/lib/auth/nextauth-options';
-import { getDefaultAccountStore } from '@/lib/auth/account-store';
-import { applyPrivateNoStoreHeaders, authorizeAccountAction } from '@/lib/auth/access';
+import { requireAuthorizedAccount } from '@/lib/auth/require-account';
+import { applyPrivateNoStoreHeaders } from '@/lib/auth/access';
 import type { UserPreferences } from '@/types';
 
 const sessionManager = SessionManager.getInstance();
@@ -42,24 +40,6 @@ function sanitizePreferences(preferences: UserPreferences) {
 
 function privateJson(body: unknown, status: number = 200) {
   return applyPrivateNoStoreHeaders(NextResponse.json(body, { status }));
-}
-
-async function requireAuthorizedAccount() {
-  const authOptions = createAuthOptions();
-  const authSession = (await getServerSession(authOptions)) as
-    | ({
-        user?: { id?: string; sessionVersion?: number };
-        revoked?: boolean;
-      } & Record<string, unknown>)
-    | null;
-
-  const decision = await authorizeAccountAction(getDefaultAccountStore(), {
-    accountId: authSession?.user?.id,
-    sessionVersion: authSession?.user?.sessionVersion,
-    revoked: authSession?.revoked,
-  });
-
-  return decision;
 }
 
 export async function GET(request: NextRequest) {

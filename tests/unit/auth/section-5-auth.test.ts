@@ -1,3 +1,5 @@
+/** @jest-environment node */
+
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -29,6 +31,23 @@ import type { CacheLike, CacheStorageLike } from '@/lib/pwa/private-cache';
 const TEST_MASTER_KEY_HEX = crypto.randomBytes(32).toString('hex');
 
 describe('Section 5 — Durable invitations, verified sign-in, and immediate suspension', () => {
+  it('requires a database in production and selects PostgreSQL when configured', async () => {
+    const env = jest.replaceProperty(process, 'env', { ...process.env, NODE_ENV: 'production' });
+    delete process.env.DATABASE_URL;
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const { getDefaultAccountStore, PostgresAccountStore } = jest.requireActual('@/lib/auth/account-store');
+        expect(() => getDefaultAccountStore()).toThrow('DATABASE_URL is required');
+        process.env.DATABASE_URL = 'postgresql://localhost/statminer_test';
+        const store = getDefaultAccountStore();
+        expect(store).toBeInstanceOf(PostgresAccountStore);
+        await store.close();
+      });
+    } finally {
+      env.restore();
+    }
+  });
+
   it('enforces single-use email-bound invitations even under concurrent redemption', async () => {
     let nowMs = Date.parse('2026-06-01T12:00:00.000Z');
     const store = new InMemoryAccountStore({ now: () => nowMs });

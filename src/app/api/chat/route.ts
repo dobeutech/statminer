@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getServerSession } from 'next-auth';
+import { accountDenial, requireAuthorizedAccount } from '@/lib/auth/require-account';
 import { ChatRequestSchema } from '@/types';
 import { sendToLLMProviders } from '@/lib/llm-providers';
 import logger from '@/lib/logger';
@@ -7,13 +7,8 @@ import { z } from 'zod';
 
 export async function POST(request: NextRequest) {
   try {
-    const session = await getServerSession();
-    if (!session?.user) {
-      return NextResponse.json(
-        { success: false, error: 'Authentication required' },
-        { status: 401 }
-      );
-    }
+    const auth = await requireAuthorizedAccount();
+    if (!auth.allowed) return accountDenial(auth);
 
     const body = await request.json();
     const { message, providers, streaming, apiKeys, history } = ChatRequestSchema.parse(body);

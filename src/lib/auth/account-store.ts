@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { Pool } from 'pg';
 
 export type AccountRole = 'member' | 'admin';
 export type AccountStatus = 'active' | 'suspended' | 'deleted';
@@ -39,7 +40,7 @@ export type RedeemInvitationResult =
 export interface AccountStore {
   getAccountById(accountId: string): Promise<AccountRecord | null>;
   getAccountByEmail(email: string): Promise<AccountRecord | null>;
-  hasPendingInvitationForEmail(email: string): Promise<boolean>;
+  redeemInvitationForEmail(verifiedEmail: string): Promise<AccountRecord | null>;
   createInvitation(input: {
     email: string;
     invitedBy: string | null;
@@ -62,6 +63,26 @@ export function normalizeEmail(email: string): string {
 
 export function hashInvitationToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
+}
+
+function newInvitation(input: Parameters<AccountStore['createInvitation']>[0]) {
+  const email = normalizeEmail(input.email);
+  if (!email || !email.includes('@')) {
+    throw new Error('Invitation requires a valid recipient email');
+  }
+  const ttlMs = input.ttlMs ?? DEFAULT_INVITE_TTL_MS;
+  if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0) {
+    throw new RangeError('Invitation ttlMs must be a positive integer');
+  }
+  const rawToken = crypto.randomBytes(32).toString('base64url');
+  return {
+    id: `inv_${crypto.randomBytes(12).toString('hex')}`,
+    email,
+    invitedBy: input.invitedBy,
+    ttlMs,
+    rawToken,
+    tokenHash: hashInvitationToken(rawToken),
+  };
 }
 
 /**
@@ -95,19 +116,20 @@ export class InMemoryAccountStore implements AccountStore {
     return this.getAccountById(id);
   }
 
-  async hasPendingInvitationForEmail(email: string): Promise<boolean> {
-    const normalized = normalizeEmail(email);
+  async redeemInvitationForEmail(verifiedEmail: string): Promise<AccountRecord | null> {
+    const email = normalizeEmail(verifiedEmail);
     const nowMs = this.now();
     for (const invite of this.invitationsById.values()) {
       if (
-        invite.email === normalized &&
+        invite.email === email &&
         invite.status === 'pending' &&
         Date.parse(invite.expiresAt) > nowMs
       ) {
-        return true;
+        const result = this.redeem(invite, email);
+        return result.ok ? result.account : null;
       }
     }
-    return false;
+    return null;
   }
 
   async createInvitation(input: {
@@ -115,24 +137,13 @@ export class InMemoryAccountStore implements AccountStore {
     invitedBy: string | null;
     ttlMs?: number;
   }): Promise<{ invitation: InvitationRecord; rawToken: string }> {
-    const normalized = normalizeEmail(input.email);
-    if (!normalized || !normalized.includes('@')) {
-      throw new Error('Invitation requires a valid recipient email');
-    }
-
-    const ttlMs = input.ttlMs ?? DEFAULT_INVITE_TTL_MS;
-    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
-      throw new RangeError('Invitation ttlMs must be positive');
-    }
-
+    const { id, email, invitedBy, ttlMs, rawToken, tokenHash } = newInvitation(input);
     const nowMs = this.now();
-    const rawToken = crypto.randomBytes(32).toString('base64url');
-    const tokenHash = hashInvitationToken(rawToken);
     const invitation: InvitationRecord = {
-      id: `inv_${crypto.randomBytes(12).toString('hex')}`,
-      email: normalized,
+      id,
+      email,
       tokenHash,
-      invitedBy: input.invitedBy,
+      invitedBy,
       status: 'pending',
       expiresAt: new Date(nowMs + ttlMs).toISOString(),
       redeemedAt: null,
@@ -175,7 +186,10 @@ export class InMemoryAccountStore implements AccountStore {
     if (!invite) {
       return { ok: false, reason: 'invalid_token' };
     }
+    return this.redeem(invite, normalizedEmail);
+  }
 
+  private redeem(invite: InvitationRecord, normalizedEmail: string): RedeemInvitationResult {
     if (invite.status === 'redeemed') {
       return { ok: false, reason: 'already_redeemed' };
     }
@@ -256,9 +270,200 @@ export class InMemoryAccountStore implements AccountStore {
   }
 }
 
-let defaultAccountStore: AccountStore = new InMemoryAccountStore();
+const accountFields = `
+  id, email, role, status, session_version AS "sessionVersion",
+  email_verified_at AS "emailVerifiedAt", suspended_at AS "suspendedAt",
+  created_at AS "createdAt", updated_at AS "updatedAt"
+`;
+const invitationFields = `
+  id, email, token_hash AS "tokenHash", invited_by AS "invitedBy", status,
+  expires_at AS "expiresAt", redeemed_at AS "redeemedAt", redeemed_by AS "redeemedBy",
+  revoked_at AS "revokedAt", created_at AS "createdAt"
+`;
+
+type AccountRow = Omit<AccountRecord, 'emailVerifiedAt' | 'suspendedAt' | 'createdAt' | 'updatedAt'> & {
+  emailVerifiedAt: Date;
+  suspendedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+};
+type InvitationRow = Omit<InvitationRecord, 'expiresAt' | 'redeemedAt' | 'revokedAt' | 'createdAt'> & {
+  expiresAt: Date;
+  redeemedAt: Date | null;
+  revokedAt: Date | null;
+  createdAt: Date;
+};
+
+function accountRecord(row: AccountRow): AccountRecord {
+  return {
+    ...row,
+    emailVerifiedAt: row.emailVerifiedAt.toISOString(),
+    suspendedAt: row.suspendedAt?.toISOString() ?? null,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+function invitationRecord(row: InvitationRow): InvitationRecord {
+  return {
+    ...row,
+    expiresAt: row.expiresAt.toISOString(),
+    redeemedAt: row.redeemedAt?.toISOString() ?? null,
+    revokedAt: row.revokedAt?.toISOString() ?? null,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export class PostgresAccountStore implements AccountStore {
+  private readonly pool: Pool;
+
+  constructor(connectionString: string) {
+    this.pool = new Pool({ connectionString, connectionTimeoutMillis: 5000 });
+    // The pool discards failed idle connections. Request errors still propagate.
+    this.pool.on('error', (error: Error & { code?: string }) => {
+      console.error('Idle account database connection failed', error.code);
+    });
+  }
+
+  async close(): Promise<void> {
+    await this.pool.end();
+  }
+
+  async getAccountById(accountId: string): Promise<AccountRecord | null> {
+    const { rows: [row] } = await this.pool.query<AccountRow>(
+      `SELECT ${accountFields} FROM statminer.accounts WHERE id = $1`,
+      [accountId]
+    );
+    return row ? accountRecord(row) : null;
+  }
+
+  async getAccountByEmail(email: string): Promise<AccountRecord | null> {
+    const { rows: [row] } = await this.pool.query<AccountRow>(
+      `SELECT ${accountFields} FROM statminer.accounts WHERE email = $1`,
+      [normalizeEmail(email)]
+    );
+    return row ? accountRecord(row) : null;
+  }
+
+  async createInvitation(input: Parameters<AccountStore['createInvitation']>[0]) {
+    const { id, email, invitedBy, ttlMs, rawToken, tokenHash } = newInvitation(input);
+    const { rows: [row] } = await this.pool.query<InvitationRow>(
+      `INSERT INTO statminer.invitations (id, email, invited_by, expires_at, token_hash)
+       VALUES ($1, $2, $3, now() + $4 * interval '1 millisecond', $5)
+       RETURNING ${invitationFields}`,
+      [id, email, invitedBy, ttlMs, tokenHash]
+    );
+    return { invitation: invitationRecord(row), rawToken };
+  }
+
+  async revokeInvitation({ invitationId }: { invitationId: string }): Promise<boolean> {
+    const { rowCount } = await this.pool.query(
+      `UPDATE statminer.invitations SET status = 'revoked', revoked_at = now()
+       WHERE id = $1 AND status = 'pending'`,
+      [invitationId]
+    );
+    return rowCount === 1;
+  }
+
+  async redeemInvitationForEmail(verifiedEmail: string): Promise<AccountRecord | null> {
+    const result = await this.redeem(normalizeEmail(verifiedEmail));
+    return result.ok ? result.account : null;
+  }
+
+  async redeemInvitation(input: Parameters<AccountStore['redeemInvitation']>[0]) {
+    return this.redeem(normalizeEmail(input.verifiedEmail), hashInvitationToken(input.rawToken));
+  }
+
+  private async redeem(email: string, tokenHash?: string): Promise<RedeemInvitationResult> {
+    const client = await this.pool.connect();
+    let releaseError: Error | undefined;
+    try {
+      await client.query('BEGIN');
+      const { rows: [invite] } = tokenHash
+        ? await client.query<InvitationRow>(
+            `SELECT ${invitationFields} FROM statminer.invitations WHERE token_hash = $1 FOR UPDATE`,
+            [tokenHash]
+          )
+        : await client.query<InvitationRow>(
+            `SELECT ${invitationFields} FROM statminer.invitations
+             WHERE email = $1 AND status = 'pending' AND expires_at > clock_timestamp()
+             ORDER BY created_at, id LIMIT 1 FOR UPDATE`,
+            [email]
+          );
+      let result: RedeemInvitationResult;
+      if (!invite) {
+        result = { ok: false, reason: 'invalid_token' };
+      } else if (invite.status === 'redeemed') {
+        result = { ok: false, reason: 'already_redeemed' };
+      } else if (invite.status === 'revoked') {
+        result = { ok: false, reason: 'revoked' };
+      } else if (invite.email !== email) {
+        result = { ok: false, reason: 'email_mismatch' };
+      } else {
+        // The invitation lock serializes redemption and revocation. The email
+        // constraint also serializes account creation across distinct invitations.
+        const { rows: [created] } = await client.query<AccountRow>(
+          `INSERT INTO statminer.accounts (id, email, email_verified_at)
+           VALUES ($1, $2, clock_timestamp()) ON CONFLICT (email) DO NOTHING
+           RETURNING ${accountFields}`,
+          [`acct_${crypto.randomBytes(12).toString('hex')}`, email]
+        );
+        const account = created ?? (await client.query<AccountRow>(
+          `SELECT ${accountFields} FROM statminer.accounts WHERE email = $1 FOR UPDATE`,
+          [email]
+        )).rows[0];
+        const { rows: [redeemed] } = await client.query<InvitationRow>(
+          `UPDATE statminer.invitations
+           SET status = 'redeemed', redeemed_at = clock_timestamp(), redeemed_by = $2
+           WHERE id = $1 AND status = 'pending' AND expires_at > clock_timestamp()
+           RETURNING ${invitationFields}`,
+          [invite.id, account.id]
+        );
+        result = redeemed
+          ? { ok: true, account: accountRecord(account), invitation: invitationRecord(redeemed) }
+          : { ok: false, reason: 'expired' };
+      }
+      await client.query(result.ok ? 'COMMIT' : 'ROLLBACK');
+      return result;
+    } catch (error) {
+      releaseError = error instanceof Error ? error : new Error('Account database transaction failed');
+      throw error;
+    } finally {
+      client.release(releaseError);
+    }
+  }
+
+  async suspendAccount(accountId: string): Promise<AccountRecord | null> {
+    const { rows: [row] } = await this.pool.query<AccountRow>(
+      `UPDATE statminer.accounts
+       SET status = 'suspended', suspended_at = now(), updated_at = now(), session_version = session_version + 1
+       WHERE id = $1 AND status <> 'deleted' RETURNING ${accountFields}`,
+      [accountId]
+    );
+    return row ? accountRecord(row) : null;
+  }
+
+  async restoreAccount(accountId: string): Promise<AccountRecord | null> {
+    const { rows: [row] } = await this.pool.query<AccountRow>(
+      `UPDATE statminer.accounts SET status = 'active', suspended_at = NULL, updated_at = now()
+       WHERE id = $1 AND status = 'suspended' RETURNING ${accountFields}`,
+      [accountId]
+    );
+    return row ? accountRecord(row) : null;
+  }
+}
+
+let defaultAccountStore: AccountStore | undefined;
 
 export function getDefaultAccountStore(): AccountStore {
+  if (defaultAccountStore) return defaultAccountStore;
+  const connectionString = process.env.DATABASE_URL?.trim();
+  if (!connectionString && process.env.NODE_ENV === 'production') {
+    throw new Error('DATABASE_URL is required for StatMiner sign-in in production');
+  }
+  defaultAccountStore = connectionString
+    ? new PostgresAccountStore(connectionString)
+    : new InMemoryAccountStore();
   return defaultAccountStore;
 }
 

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getServerSession } from 'next-auth';
+import { accountDenial, requireAuthorizedAccount } from '@/lib/auth/require-account';
 import { z } from 'zod';
 import logger from '@/lib/logger';
 
@@ -18,13 +18,8 @@ const TestApiKeySchema = z.object({
 
 export async function POST(request: NextRequest) {
   try {
-    const authSession = await getServerSession();
-    if (!authSession?.user) {
-      return NextResponse.json(
-        { success: false, error: 'Authentication required' },
-        { status: 401 }
-      );
-    }
+    const auth = await requireAuthorizedAccount();
+    if (!auth.allowed) return accountDenial(auth);
 
     const body = await request.json();
     const { providerId, apiKey, endpoint } = TestApiKeySchema.parse(body);

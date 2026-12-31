@@ -57,23 +57,27 @@ export function createAuthOptions(config: CreateAuthOptionsConfig = {}): NextAut
         const profileEmail =
           typeof profileRecord?.email === 'string' ? profileRecord.email : '';
         const userEmail = typeof user?.email === 'string' ? user.email : '';
-        const rawEmail = profileEmail || userEmail;
-
-        if (!rawEmail || !isProviderEmailVerified(profileRecord)) {
+        if (!profileEmail || !userEmail || !isProviderEmailVerified(profileRecord)) {
           return false;
         }
-        if (profileEmail && userEmail && normalizeEmail(profileEmail) !== normalizeEmail(userEmail)) {
+        if (normalizeEmail(profileEmail) !== normalizeEmail(userEmail)) {
           return false;
         }
 
-        const email = normalizeEmail(rawEmail);
-        const existingAccount = await accountStore.getAccountByEmail(email);
-        if (existingAccount) {
-          return existingAccount.status === 'active';
-        }
+        try {
+          const email = normalizeEmail(profileEmail);
+          const existingAccount = await accountStore.getAccountByEmail(email);
+          if (existingAccount) {
+            return existingAccount.status === 'active';
+          }
 
-        // Invite-only beta: no self-service signup without a pending invitation.
-        return accountStore.hasPendingInvitationForEmail(email);
+          const enrolled = await accountStore.redeemInvitationForEmail(email);
+          return enrolled?.status === 'active';
+        } catch (error) {
+          const code = error instanceof Error && 'code' in error ? error.code : undefined;
+          console.error('Account lookup or invitation redemption failed', code);
+          return false;
+        }
       },
 
       async jwt({ token, user }) {

@@ -42,7 +42,7 @@ const WebhookEventSchema = z.object({
 });
 
 // Webhook endpoint registry (in production, store in database)
-const webhookEndpoints: Map<string, WebhookEndpoint> = new Map();
+const webhookEndpoints = new Map<string, WebhookEndpoint & { accountId: string }>();
 
 // Verify webhook signature
 function verifyWebhookSignature(
@@ -64,7 +64,9 @@ export async function GET() {
     const auth = await requireAuthorizedAccount();
     if (!auth.allowed) return accountDenial(auth);
 
-    const webhooks = Array.from(webhookEndpoints.values()).map(webhook => ({
+    const webhooks = Array.from(webhookEndpoints.values()).filter(
+      webhook => webhook.accountId === auth.account.id
+    ).map(webhook => ({
       id: webhook.id,
       url: webhook.url,
       events: webhook.events,
@@ -115,8 +117,9 @@ export async function POST(request: NextRequest) {
       }
       
       const webhookId = `webhook-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-      const webhook: WebhookEndpoint = {
+      const webhook = {
         id: webhookId,
+        accountId: auth.account.id,
         url,
         events,
         secret,
@@ -147,7 +150,7 @@ export async function POST(request: NextRequest) {
       
       // Find all webhooks subscribed to this event
       const subscribedWebhooks = Array.from(webhookEndpoints.values()).filter(
-        webhook => webhook.isActive && webhook.events.includes(event.event)
+        webhook => webhook.accountId === auth.account.id && webhook.isActive && webhook.events.includes(event.event)
       );
 
       const results = await Promise.allSettled(
@@ -270,8 +273,8 @@ export async function PUT(request: NextRequest) {
     }
 
     const webhook = webhookEndpoints.get(webhookId);
-    
-    if (!webhook) {
+
+    if (webhook?.accountId !== auth.account.id) {
       return NextResponse.json(
         { success: false, error: 'Webhook not found' },
         { status: 404 }
@@ -342,15 +345,15 @@ export async function DELETE(request: NextRequest) {
       );
     }
 
-    const deleted = webhookEndpoints.delete(webhookId);
-    
-    if (!deleted) {
+    const webhook = webhookEndpoints.get(webhookId);
+    if (webhook?.accountId !== auth.account.id) {
       return NextResponse.json(
         { success: false, error: 'Webhook not found' },
         { status: 404 }
       );
     }
 
+    webhookEndpoints.delete(webhookId);
     return NextResponse.json({
       success: true,
       message: 'Webhook deleted successfully',

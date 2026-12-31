@@ -95,6 +95,25 @@ async function googleCallback(email: string, verified = true) {
 const databaseUrl = process.env.STATMINER_AUTH_TEST_DATABASE_URL;
 const describePostgres = databaseUrl ? describe : describe.skip;
 
+it('routes misconfigured production sign-in to the generic error page', async () => {
+  const env = jest.replaceProperty(process, 'env', { ...process.env, NODE_ENV: 'production' });
+  delete process.env.DATABASE_URL;
+  const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const browser = await authGet(request('/api/auth/callback/google'), { params: { nextauth: ['callback', 'google'] } });
+    expect(browser.status).toBe(303);
+    expect(browser.headers.get('location')).toBe('/auth/error');
+    expect(browser.headers.get('cache-control')).toContain('no-store');
+    const api = await authGet(request('/api/auth/session'), { params: { nextauth: ['session'] } });
+    expect(api.status).toBe(503);
+    await expect(api.json()).resolves.toEqual({ error: 'Sign-in unavailable' });
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('DATABASE_URL'));
+  } finally {
+    log.mockRestore();
+    env.restore();
+  }
+});
+
 describePostgres('Sign-in with disposable PostgreSQL 16', () => {
   let store: PostgresAccountStore;
   let anotherStore: PostgresAccountStore;
@@ -165,6 +184,76 @@ describePostgres('Sign-in with disposable PostgreSQL 16', () => {
       expect(new URL(response.headers.get('location')!, origin).pathname).toBe('/auth/error');
       expect(cookies.has('next-auth.session-token')).toBe(false);
       expect(await store.getAccountByEmail(email)).toBeNull();
+    }
+  });
+
+  it.each(['getAccountByEmail', 'redeemInvitationForEmail'] as const)(
+    'keeps a database error in %s out of the sign-in redirect',
+    async method => {
+      const failure = jest.spyOn(store, method).mockRejectedValueOnce(
+        Object.assign(new Error('internal database details'), { code: 'DATABASE_TEST_FAILURE' })
+      );
+      const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const denied = await googleCallback('database-failure@example.test');
+        const location = new URL(denied.headers.get('location')!, origin);
+        expect(location.pathname).toBe('/auth/error');
+        expect(location.searchParams.get('error')).toBe('AccessDenied');
+        expect(cookies.has('next-auth.session-token')).toBe(false);
+        expect(log).toHaveBeenCalledWith(
+          'Account lookup or invitation redemption failed', 'DATABASE_TEST_FAILURE'
+        );
+      } finally {
+        failure.mockRestore();
+        log.mockRestore();
+      }
+    }
+  );
+
+  it('limits webhook registration, listing, delivery and changes to its owner', async () => {
+    const owner = 'webhook-owner@example.test';
+    const member = 'webhook-member@example.test';
+    for (const email of [owner, member]) await store.createInvitation({ email, invitedBy: null });
+    await googleCallback(owner);
+    const ownerCookies = new Map(cookies);
+    const webhookUrl = 'https://webhook.test/events';
+    const triggeredEvent = 'session.created';
+    const register = await webhooks.POST(request('/api/webhooks', {
+      method: 'POST',
+      headers: { 'x-webhook-action': 'register' },
+      body: JSON.stringify({
+        url: webhookUrl,
+        events: [triggeredEvent],
+        secret: 'synthetic-webhook-secret',
+      }),
+    }));
+    expect(register.status).toBe(200);
+    const { webhook } = await register.json();
+    const endpointPath = `/api/webhooks?id=${encodeURIComponent(webhook.id)}`;
+    const trigger = () => webhooks.POST(request('/api/webhooks', {
+      method: 'POST',
+      headers: { 'x-webhook-action': 'trigger' },
+      body: JSON.stringify({ event: triggeredEvent, payload: {} }),
+    }));
+    const delivery = jest.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
+    try {
+      await googleCallback(member);
+      await expect((await webhooks.GET()).json()).resolves.toMatchObject({ count: 0 });
+      expect((await webhooks.PUT(request(endpointPath, {
+        method: 'PUT', body: JSON.stringify({ url: 'https://other.test/events' }),
+      }))).status).toBe(404);
+      expect((await webhooks.DELETE(request(endpointPath, { method: 'DELETE' }))).status).toBe(404);
+      await expect((await trigger()).json()).resolves.toMatchObject({ webhooksTriggered: 0 });
+      expect(delivery).not.toHaveBeenCalled();
+
+      cookies.clear();
+      for (const [name, value] of ownerCookies) cookies.set(name, value);
+      await expect((await webhooks.GET()).json()).resolves.toMatchObject({ count: 1 });
+      await expect((await trigger()).json()).resolves.toMatchObject({ successCount: 1 });
+      expect(delivery).toHaveBeenCalledWith(webhookUrl, expect.anything());
+      expect((await webhooks.DELETE(request(endpointPath, { method: 'DELETE' }))).status).toBe(200);
+    } finally {
+      delivery.mockRestore();
     }
   });
 

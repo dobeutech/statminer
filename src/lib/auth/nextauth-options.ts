@@ -64,14 +64,20 @@ export function createAuthOptions(config: CreateAuthOptionsConfig = {}): NextAut
           return false;
         }
 
-        const email = normalizeEmail(profileEmail);
-        const existingAccount = await accountStore.getAccountByEmail(email);
-        if (existingAccount) {
-          return existingAccount.status === 'active';
-        }
+        try {
+          const email = normalizeEmail(profileEmail);
+          const existingAccount = await accountStore.getAccountByEmail(email);
+          if (existingAccount) {
+            return existingAccount.status === 'active';
+          }
 
-        const enrolled = await accountStore.redeemInvitationForEmail(email);
-        return enrolled?.status === 'active';
+          const enrolled = await accountStore.redeemInvitationForEmail(email);
+          return enrolled?.status === 'active';
+        } catch (error) {
+          const code = error instanceof Error && 'code' in error ? error.code : undefined;
+          console.error('Account lookup or invitation redemption failed', code);
+          return false;
+        }
       },
 
       async jwt({ token, user }) {
